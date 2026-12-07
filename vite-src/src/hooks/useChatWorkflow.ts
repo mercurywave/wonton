@@ -2,7 +2,7 @@ import { useRef, useCallback, useMemo, useEffect } from "react";
 import { ChatMessage, ChatHistoryEntry, ImageAttachment, Flow, FlowState, FlowActionButton, Won, SubagentMeta, SubagentOptions, ReasoningEffort, FlowCustomTool } from "../types/chat";
 import { FeedbackPayload, addToast } from "../contexts";
 import { agentStore } from "../store/agents";
-import { resolveTempFilePath } from "../utils/platformUtils";
+import { isBackendConnected, resolveTempFilePath } from "../utils/platformUtils";
 import { filesystem } from "../utils/electronFs";
 import { sanitizeAndResolvePath } from "../tools/pathTools";
 import { chatStore } from "../store/chats";
@@ -14,7 +14,7 @@ import { toolStore } from "../store/tools";
 import { emit } from "../contexts";
 import { loadAndResolveSettings } from "./useChatSettings";
 import { runQuery as runQueryImpl } from "./useLLMQuery";
-import { runToolCallLoop } from "./useChatApi";
+import { isToolCallLoopRunning, runToolCallLoop } from "./useChatApi";
 import { filterToAvailableTools } from "../tools";
 import { getAgentByName, resolveAgentFolderPath } from "../utils/agents";
 import { reserveTempFile as reserveTempFileUtil, writeTempFile } from "../utils/tempFiles";
@@ -23,6 +23,7 @@ import { combineCustomTools, getPresetCommandTools } from "../utils/customTools"
 
 // Threshold: if output exceeds this, write to temp file instead of inline
 const LARGE_OUTPUT_THRESHOLD = 4096; // 4KB
+const crossChatSubmissions = new Set<string>();
 
 function getToolSetFromPermissions(agent: import("../types/chat").Agent | undefined): string[] {
   if (!agent?.toolPermissions) return [];
@@ -144,6 +145,28 @@ export async function submitChatPrompt({
   return true;
 }
 
+async function submitMainPrompt(
+  projectId: string,
+  chatId: string,
+  prompt: string,
+  showFeedback?: UseChatWorkflowOptions["showFeedback"],
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return submitChatPrompt({
+    projectId,
+    chatId,
+    prompt,
+    showFeedback,
+    submit: async (processedPrompt, _originalPrompt, onAccepted) => {
+      onAccepted();
+      await buildWon(projectId, chatId, undefined, showFeedback, signal).runPrompt(processedPrompt);
+      const mainLogId = chatStore.getLogId(projectId, chatId);
+      return [...(chatLogsStore.getLog(projectId, mainLogId) ?? [])]
+        .reverse().find((message) => message.role === "assistant");
+    },
+  });
+}
+
 // logId is assumed to mean that this is running in a subagent/historic version
 // Don't pass from main chat thread even if you know it
 export function buildWon(
@@ -163,6 +186,16 @@ export function buildWon(
     const flow = flowStore.getFlows().find((candidate) => candidate.id === chat?.workflowId);
 
     return combineCustomTools(toolStore.getTools(), flow?.tools, getPresetCommandTools(projectMeta));
+  }
+
+  async function getTargetChat(targetChatId: string) {
+    if (typeof targetChatId !== "string" || !targetChatId.trim()) {
+      throw new Error("A chat ID is required");
+    }
+    await chatStore.load(projectId);
+    const target = chatStore.getChat(projectId, targetChatId);
+    if (!target) throw new Error(`Chat "${targetChatId}" not found in this project`);
+    return target;
   }
 
   async function readFile(path: string): Promise<string> {
@@ -331,6 +364,43 @@ export function buildWon(
       emit("navigateToChat", { chatId: newChatId });
 
       return chatMeta;
+    },
+    async createChat(options) {
+      if (!isBackendConnected()) throw new Error("createChat: storage is not available");
+      if (options?.name !== undefined && (typeof options.name !== "string" || !options.name.trim())) {
+        throw new Error("createChat: name must be a non-empty string");
+      }
+      await chatStore.load(projectId);
+      return chatStore.createChat(projectId, options?.name);
+    },
+    async getChatHistoryById(targetChatId) {
+      const target = await getTargetChat(targetChatId);
+      const targetLogId = chatStore.getLogId(projectId, target.id);
+      await chatLogsStore.load(projectId, targetLogId);
+      return (chatLogsStore.getLog(projectId, targetLogId) ?? [])
+        .map(message => ({ role: message.role, content: message.content }));
+    },
+    async submitPromptToChat(targetChatId, prompt) {
+      if (typeof prompt !== "string" || !prompt.trim()) {
+        throw new Error("submitPromptToChat: prompt must be a non-empty string");
+      }
+      const key = JSON.stringify([projectId, targetChatId]);
+      if (crossChatSubmissions.has(key)) {
+        throw new Error(`Chat "${targetChatId}" is already processing a message`);
+      }
+      crossChatSubmissions.add(key);
+      try {
+        const target = await getTargetChat(targetChatId);
+        if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
+        if (isToolCallLoopRunning(projectId, chatStore.getLogId(projectId, target.id))) {
+          throw new Error(`Chat "${targetChatId}" is already processing a message`);
+        }
+        if (!await submitMainPrompt(projectId, targetChatId, prompt, showFeedback, signal)) {
+          throw new Error("submitPromptToChat: the destination did not accept the prompt");
+        }
+      } finally {
+        crossChatSubmissions.delete(key);
+      }
     },
     async runQuery(messages: string | ChatHistoryEntry[], options) {
       const messageArr: ChatHistoryEntry[] = (typeof messages === 'string') 
@@ -569,7 +639,7 @@ export function buildWon(
         toolNames: resolvedTools.map(t => t.function.name),
         folderPath,
         initialMessages: [...chatMessages, userChatMessage],
-        signal: undefined,
+        signal,
         projectId,
         chatId,
         logId: mainLogId,
@@ -605,20 +675,7 @@ export function buildWon(
       }
       if (logId) { throw new Error("Cannot submitPrompt from sub agent"); }
 
-      await submitChatPrompt({
-        projectId,
-        chatId,
-        prompt,
-        showFeedback,
-        submit: async (processedPrompt, _originalPrompt, onAccepted) => {
-          onAccepted();
-          await buildWon(projectId, chatId, undefined, showFeedback).runPrompt(processedPrompt);
-          const mainLogId = chatStore.getLogId(projectId, chatId);
-          return mainLogId
-            ? [...(chatLogsStore.getLog(projectId, mainLogId) ?? [])].reverse().find((message) => message.role === "assistant")
-            : undefined;
-        },
-      });
+      await submitMainPrompt(projectId, chatId, prompt, showFeedback, signal);
     },
   };
 }

@@ -48,7 +48,35 @@ interface ToolCallLoopResult {
   stats: LLMStats | null;
 }
 
+const activeToolCallLoops = new Map<string, AbortController>();
+
+export function isToolCallLoopRunning(projectId: string, logId: string): boolean {
+  return activeToolCallLoops.has(JSON.stringify([projectId, logId]));
+}
+
 export async function runToolCallLoop(options: ToolCallLoopOptions): Promise<ToolCallLoopResult> {
+  const { projectId, logId } = options;
+  if (!projectId || !logId) return runToolCallLoopImpl(options);
+  const key = JSON.stringify([projectId, logId]);
+  if (activeToolCallLoops.has(key)) {
+    throw new Error("This chat thread is already processing a message");
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) controller.abort();
+  activeToolCallLoops.set(key, controller);
+  try {
+    if (controller.signal.aborted) throw new DOMException("The operation was aborted", "AbortError");
+    return await runToolCallLoopImpl({ ...options, signal: controller.signal });
+  } finally {
+    options.signal?.removeEventListener("abort", abort);
+    chatLogsStore.clearPendingMessage(projectId, logId);
+    activeToolCallLoops.delete(key);
+  }
+}
+
+async function runToolCallLoopImpl(options: ToolCallLoopOptions): Promise<ToolCallLoopResult> {
   const {
     settings,
     systemPrompt,
@@ -659,9 +687,6 @@ export function useChatApi(
         return undefined;
       } finally {
         setIsLoading(false);
-        if (projectId && logId) {
-          chatLogsStore.clearPendingMessage(projectId, logId);
-        }
       }
     },
     [settings, projectId, chatId, projectMeta, agentSystemPrompt, generateTitle, folderPath, agentId, onValidate, customTools, enabledToolNames, allAgents, logId, onChatUpdated, reasoningEffort, isMainLog, onSuggestionsGenerated]
@@ -669,10 +694,10 @@ export function useChatApi(
 
   const stopGeneration = useCallback(() => {
     abortRef.current?.abort();
-    setIsLoading(false);
     if (projectId && logId) {
-      chatLogsStore.clearPendingMessage(projectId, logId);
+      activeToolCallLoops.get(JSON.stringify([projectId, logId]))?.abort();
     }
+    setIsLoading(false);
     // Also abort any active workflow hooks
     emit("abortWorkflow");
   }, [projectId, logId]);

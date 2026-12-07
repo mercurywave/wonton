@@ -229,6 +229,9 @@ export interface Won {
       initialPrompt?: string;
     }
   ): Promise<ChatMeta>;
+  createChat(options?: { name?: string }): Promise<ChatMeta>;
+  getChatHistoryById(chatId: string): Promise<ChatHistoryEntry[]>;
+  submitPromptToChat(chatId: string, prompt: string): Promise<void>;
   runQuery(messages: string | ChatHistoryEntry[], options?: WonQueryOptions): Promise<string>;
   runCommand(command: string): Promise<string>;
   runCommandDetails(command: string): Promise<{ stdout: string; stderr: string; code: number | null }>;

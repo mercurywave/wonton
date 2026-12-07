@@ -122,6 +122,7 @@ async function createChat(
     await chatLogsStore.reserveLog(projectId, queriesLogId);
   } catch (err) {
     console.error("createChat: failed to write chat files", err);
+    throw err;
   }
 
   return chatMeta;

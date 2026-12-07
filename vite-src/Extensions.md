@@ -120,6 +120,23 @@ All JavaScript hooks receive a `won` object. Below is the complete API surface:
 | `getChatDraft` | `() => string` | Get the text the user has typed but not yet sent |
 | `setChatDraft` | `(draft: string) => Promise<void>` | Set the text in the input field |
 
+### Other Chats
+
+These methods address independent chats in the current project. They do not change the selected chat.
+Chat IDs are distinct from subagent and version log IDs.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `createChat` | `(options?: { name?: string }) => Promise<ChatMeta>` | Create an empty chat with no workflow and return its metadata, including `id` |
+| `getChatHistoryById` | `(chatId: string) => Promise<ChatHistoryEntry[]>` | Load the chat's current main-thread history as `{ role, content }` entries |
+| `submitPromptToChat` | `(chatId: string, prompt: string) => Promise<void>` | Send a prompt to the chat's main thread, running its workflow hooks and waiting for completion. Rejects if that thread is already processing |
+
+```js
+const chat = await won.createChat({ name: "Follow-up" });
+await won.submitPromptToChat(chat.id, "Investigate the implementation.");
+const history = await won.getChatHistoryById(chat.id);
+```
+
 ### LLM Queries
 
 | Method | Signature | Description |

@@ -189,6 +189,7 @@ const chatLogsStore: ChatLogsStore = {
         await filesystem.writeFile(`${msgsDir}/${logId}.jsonl`, "");
       } catch (err) {
         console.error("chatLogsStore: failed to create log file", err);
+        throw err;
       }
     }
 
