@@ -33,6 +33,7 @@ states:
                     prompt = `Implement the changes`;
                 }
                 await won.advance("implement");
+                await won.setChatDraft("");
                 await won.submitPrompt(prompt);
             }
     implement:

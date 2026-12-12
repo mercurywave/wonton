@@ -444,7 +444,11 @@ const chatStore: ChatsStore = {
   },
 
   async setChatDraft(projectId, chatId, draft, silent?: boolean) {
-    await this.updateChatMeta(projectId, chatId, { draft }, silent);
+    // Set the draft in memory and persist it immediately, cancelling any
+    // pending autosave timer
+    updateDraft(projectId, chatId, { text: draft });
+    await flushDraft(projectId, chatId);
+    if (!silent) dispatch(projectId);
   },
 
   async updateChatMeta(projectId, chatId, updates, silent?: boolean) {
