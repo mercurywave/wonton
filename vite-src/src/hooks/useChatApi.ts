@@ -110,7 +110,7 @@ async function runToolCallLoopImpl(options: ToolCallLoopOptions): Promise<ToolCa
   const allAssistantMessages: ChatMessageWithToolCalls[] = [];
   let hasMoreToolCalls = true;
   let round = 0;
-  const MAX_TOOL_ROUNDS = 100;
+  const MAX_TOOL_ROUNDS = settings.maxToolRounds > 0 ? settings.maxToolRounds : 200;
   const persistedMessageIds = new Set<string>();
   const requestStartTime = Date.now();
 

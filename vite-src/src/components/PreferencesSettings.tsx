@@ -29,6 +29,26 @@ export default function PreferencesSettings() {
         </div>
 
         <div className={styles.field}>
+          <label htmlFor="maxToolRounds">Max tool call rounds</label>
+          <input
+            id="maxToolRounds"
+            type="number"
+            className={styles.input}
+            min={1}
+            max={10000}
+            value={settings.maxToolRounds}
+            onChange={(e) => {
+              const parsed = parseInt(e.target.value, 10);
+              if (Number.isNaN(parsed)) return;
+              onUpdate({ maxToolRounds: Math.min(10000, Math.max(1, parsed)) });
+            }}
+          />
+          <span className={styles.hint}>
+            Maximum number of tool call rounds per message before the agent stops (default 200).
+          </span>
+        </div>
+
+        <div className={styles.field}>
           <label className={styles.checkboxLabel}>
             <input
               type="checkbox"

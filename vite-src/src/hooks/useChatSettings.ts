@@ -12,6 +12,7 @@ export interface ChatSettings {
   reasoningEffort: ReasoningEffort;
   notificationBehavior: "always" | "unfocused" | "never";
   disableSuggestedFollowUps: boolean;
+  maxToolRounds: number;
   lastProjectId: string;
   porkbunServerUrl: string;
   porkbunApiKey: string;
@@ -29,6 +30,7 @@ export interface ResolvedServerSettings {
   modelAliases: Record<string, string>;
   reasoningEffort: ReasoningEffort;
   disableSuggestedFollowUps: boolean;
+  maxToolRounds: number;
 }
 
 interface ChatStateFile {
@@ -42,6 +44,7 @@ const DEFAULT_SETTINGS: Omit<ChatSettings, "servers" | "activeServerId"> = {
   reasoningEffort: "none",
   notificationBehavior: "unfocused",
   disableSuggestedFollowUps: false,
+  maxToolRounds: 200,
   lastProjectId: "default",
   porkbunServerUrl: "",
   porkbunApiKey: "",
@@ -208,6 +211,7 @@ export function resolveSettings(settings: ChatSettings): ResolvedServerSettings 
       modelAliases: {},
       reasoningEffort: DEFAULT_SETTINGS.reasoningEffort,
       disableSuggestedFollowUps: DEFAULT_SETTINGS.disableSuggestedFollowUps,
+      maxToolRounds: DEFAULT_SETTINGS.maxToolRounds,
     };
   }
 
@@ -221,6 +225,7 @@ export function resolveSettings(settings: ChatSettings): ResolvedServerSettings 
     modelAliases: server.modelAliases,
     reasoningEffort: settings.reasoningEffort,
     disableSuggestedFollowUps: settings.disableSuggestedFollowUps,
+    maxToolRounds: settings.maxToolRounds,
   };
 }
 
