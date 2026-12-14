@@ -30,6 +30,25 @@ const TEXT_EXTENSIONS = new Set([
   ".lua", ".pl", ".r", ".dart", ".zig", ".nim",
 ]);
 
+// Directory names that are skipped by default during traversal.
+// These almost always contain generated/vendored content that is slow to
+// traverse and rarely useful to search. The agent can override this by
+// passing an explicit `include` glob that targets one of these folders.
+const DEFAULT_EXCLUDED_DIRS = new Set([
+  // Dependency / package caches
+  "node_modules", "bower_components", "jspm_packages", "web_modules",
+  ".pnpm-store", ".yarn", ".yarn-cache", ".npm", ".cache",
+  // Build output & bundles
+  "dist", "build", "out", "target", "bin", "obj", "release", ".nyc_output",
+  ".next", ".nuxt", ".svelte-kit", ".astro", ".vercel", ".netlify",
+  "__pycache__", ".tox", "venv", ".venv", "env", "virtualenv",
+  // VCS & editor/OS metadata
+  ".git", ".svn", ".hg", ".idea", ".vscode",
+  // Other common heavy/generated dirs
+  ".gradle", ".terraform", ".dart_tool", ".pub-cache",
+  ".bundle", "vendor",
+]);
+
 export class SearchContentsHandler implements ToolHandler {
   private static instance: SearchContentsHandler;
 
@@ -65,7 +84,11 @@ export class SearchContentsHandler implements ToolHandler {
       },
     },
   };
-  
+
+  // Directories like node_modules, dist, build, .git, etc. are skipped by
+  // default for performance; the output lists which ones were found so the
+  // agent can search them explicitly via the `include` parameter if needed.
+
   isAvailable?(folderPath?: string): boolean{
     return !!folderPath;
   }
@@ -210,6 +233,75 @@ export class SearchContentsHandler implements ToolHandler {
   }
 
   /**
+   * Returns true if a directory should be skipped. A directory is excluded if
+   * ANY of its path segments (relative to the search root) matches the default
+   * exclusion list — this catches node_modules nested inside things like
+   * app.asar archives — unless an explicit `include` glob targets the folder.
+   */
+  private directoryIsExcluded(
+    relPath: string,
+    excludedDirs: Set<string> | undefined,
+    include: string | undefined,
+    folderPath: string,
+    fullPath: string
+  ): boolean {
+    if (excludedDirs === undefined) return false;
+
+    // An explicit include glob targeting this directory overrides the skip
+    if (include && this.directoryMatchesInclude(fullPath, folderPath, include)) {
+      return false;
+    }
+
+    // Check every path segment (not just the directory's own name) against
+    // the default exclusion list, so excluded dirs nested inside things like
+    // asar archives are still skipped.
+    const segments = relPath.split("/");
+    const hasExcluded = (parts: string[]) =>
+      parts.some((s) => DEFAULT_EXCLUDED_DIRS.has(s) || s.endsWith(".asar"));
+    if (!hasExcluded(segments)) return false;
+
+    // If an ancestor was already excluded, this dir is skipped implicitly;
+    // don't record it separately so the output reports the outermost dir only.
+    if (hasExcluded(segments.slice(0, -1))) {
+      return true;
+    }
+
+    this.recordExcludedDir(excludedDirs, relPath);
+    return true;
+  }
+
+  /**
+   * Returns true if the directory (or anything under it) matches the include
+   * glob, meaning the agent explicitly asked to search inside it and the
+   * default exclusion should be overridden.
+   */
+  private directoryMatchesInclude(dirPath: string, baseDir: string, include: string): boolean {
+    const normBaseDir = baseDir.replace(/\\/g, "/");
+    const normDir = dirPath.replace(/\\/g, "/");
+    const relDir = normDir.startsWith(normBaseDir + "/")
+      ? normDir.slice(normBaseDir.length + 1)
+      : normDir;
+
+    // Match the directory itself or anything nested beneath it
+    const patterns = [relDir, `${relDir}/**`, `${relDir}/**/*`];
+    return patterns.some((p) => minimatch(p, include));
+  }
+
+  /**
+   * Record an excluded directory (relative path) in the set used to build
+   * the "excludedDirectories" list in the tool output.
+   */
+  private recordExcludedDir(excludedDirs: Set<string> | undefined, relPath: string): void {
+    if (excludedDirs === undefined) return;
+    // Use the trailing directory name as the key so nested excluded dirs
+    // (e.g. inside asar archives) are reported without long path noise.
+    const name = relPath.split("/").pop();
+    if (name && !excludedDirs.has(name)) {
+      excludedDirs.add(name);
+    }
+  }
+
+  /**
    * Check if a file path should be included in the search based on extension.
    * Returns false for files with extensions that are commonly binary.
    */
@@ -243,7 +335,8 @@ export class SearchContentsHandler implements ToolHandler {
     projectId: string | undefined,
     folderPath: string,
     include?: string,
-    exclude?: string
+    exclude?: string,
+    excludedDirs?: Set<string>
   ): Promise<boolean> {
     if (results.length >= maxResults) {
       return true;
@@ -252,18 +345,44 @@ export class SearchContentsHandler implements ToolHandler {
     if (!filesystem) return false;
 
     try {
-      const entries = await filesystem.readDirectory(dirPath);
-      const entriesList: string[] = entries.map(e => e.entry);
+      let entriesList: string[];
+      try {
+        const entries = await filesystem.readDirectory(dirPath);
+        entriesList = entries.map(e => e.entry);
+      } catch {
+        // Not a real directory (e.g., an Electron .asar archive). Electron
+        // transparently serves directory listings for asar contents, so a
+        // path like "release/win-unpacked/resources/app.asar" can be read as
+        // a directory even though stat reports it as a file. Search inside it
+        // anyway, but apply the default exclusion list to every path segment
+        // (see directoryIsExcluded) so nested node_modules etc. are skipped.
+        entriesList = [""];
+      }
 
       // Collect file and directory paths separately
       const files: string[] = [];
       const directories: { path: string; entry: string }[] = [];
 
+      // Compute the relative prefix once per directory, with separator- and
+      // case-insensitive matching (folderPath from context may use backslashes
+      // or different casing than the concatenated dirPath). If the prefix
+      // can't be stripped, fall back to the full path — exclusion checks
+      // scan all segments, so they still work either way.
+      const normDir = dirPath.replace(/\\/g, "/");
+      const normBase = folderPath.replace(/\\/g, "/");
+      let relPrefix: string;
+      if (normDir.toLowerCase() === normBase.toLowerCase()) {
+        relPrefix = "";
+      } else if (normDir.toLowerCase().startsWith(normBase.toLowerCase() + "/")) {
+        relPrefix = normDir.slice(normBase.length + 1) + "/";
+      } else {
+        relPrefix = normDir + "/";
+      }
+
       for (const entry of entriesList) {
         if (entry.startsWith(".")) continue;
 
-        const entryRelPath = `${folderPath === dirPath ? "" : dirPath.replace(folderPath + "/", "")}${entry}`;
-        const relPath = entryRelPath.startsWith("/") ? entryRelPath.slice(1) : entryRelPath;
+        const relPath = `${relPrefix}${entry}`;
 
         if (projectId) {
           const meta = projectMetaStore.getProjectMeta(projectId);
@@ -278,7 +397,12 @@ export class SearchContentsHandler implements ToolHandler {
           const stat = await filesystem.getStats(fullPath);
           if (!stat) continue;
 
-          if (stat.isDirectory) {
+          if (stat.isDirectory || entriesList[0] === "") {
+            // Treat as a directory if it reports as one, or if the parent was
+            // an asar archive (where stat lies about directories).
+            if (this.directoryIsExcluded(relPath, excludedDirs, include, folderPath, fullPath)) {
+              continue;
+            }
             directories.push({ path: fullPath, entry });
           } else {
             files.push(fullPath);
@@ -359,7 +483,7 @@ export class SearchContentsHandler implements ToolHandler {
       // due to permission checks that depend on projectId)
       for (const dir of directories) {
         if (results.length >= maxResults) break;
-        const done = await this.searchDirectory(dir.path, query, results, maxResults, depth + 1, projectId, folderPath, include, exclude);
+        const done = await this.searchDirectory(dir.path, query, results, maxResults, depth + 1, projectId, folderPath, include, exclude, excludedDirs);
         if (done) return true;
       }
     } catch {
@@ -390,7 +514,10 @@ export class SearchContentsHandler implements ToolHandler {
     }
 
     const results: ContentSearchResult[] = [];
-    const done = await this.searchDirectory(folderPath, query, results, maxResults, 0, projectId, folderPath, include, exclude);
+    // Only track excluded dirs when no explicit include glob was provided;
+    // with an include the search is targeted and default exclusions may be overridden.
+    const excludedDirs = include ? undefined : new Set<string>();
+    const done = await this.searchDirectory(folderPath, query, results, maxResults, 0, projectId, folderPath, include, exclude, excludedDirs ?? DEFAULT_EXCLUDED_DIRS);
 
     const reservedTempFiles = (chatId && projectId)
       ? await chatStore.getReservedTempFiles(projectId, chatId)
@@ -492,9 +619,18 @@ export class SearchContentsHandler implements ToolHandler {
       };
     });
 
+    // Directories that were skipped by the default exclusion list, sorted for
+    // stable output. Reported so the agent knows it can search deeper by
+    // passing an explicit `include` glob targeting one of these folders.
+    const excludedDirectories = excludedDirs ? Array.from(excludedDirs).sort() : [];
+
     const output = JSON.stringify({
       results: relResults,
       truncated: done,
+      excludedDirectories,
+      excludedDirectoriesNote: excludedDirectories.length > 0
+        ? "These directories were skipped by default (dependency/build/cache folders). To search inside one, pass an include glob targeting it, e.g. include: 'node_modules/pkg/**'."
+        : undefined,
     });
 
     return {
