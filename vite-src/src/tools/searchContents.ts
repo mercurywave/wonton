@@ -345,19 +345,13 @@ export class SearchContentsHandler implements ToolHandler {
     if (!filesystem) return false;
 
     try {
-      let entriesList: string[];
-      try {
-        const entries = await filesystem.readDirectory(dirPath);
-        entriesList = entries.map(e => e.entry);
-      } catch {
-        // Not a real directory (e.g., an Electron .asar archive). Electron
-        // transparently serves directory listings for asar contents, so a
-        // path like "release/win-unpacked/resources/app.asar" can be read as
-        // a directory even though stat reports it as a file. Search inside it
-        // anyway, but apply the default exclusion list to every path segment
-        // (see directoryIsExcluded) so nested node_modules etc. are skipped.
-        entriesList = [""];
-      }
+      // Only traverse paths that stat reports as real directories. Some
+      // pseudo-directories (e.g., Electron .asar archives, which can be read
+      // as directories despite being files) are deliberately not traversed;
+      // their contents are low-value duplicates of source/dependencies
+      // available elsewhere in the project.
+      const entries = await filesystem.readDirectory(dirPath);
+      const entriesList: string[] = entries.map(e => e.entry);
 
       // Collect file and directory paths separately
       const files: string[] = [];
@@ -397,9 +391,7 @@ export class SearchContentsHandler implements ToolHandler {
           const stat = await filesystem.getStats(fullPath);
           if (!stat) continue;
 
-          if (stat.isDirectory || entriesList[0] === "") {
-            // Treat as a directory if it reports as one, or if the parent was
-            // an asar archive (where stat lies about directories).
+          if (stat.isDirectory) {
             if (this.directoryIsExcluded(relPath, excludedDirs, include, folderPath, fullPath)) {
               continue;
             }
